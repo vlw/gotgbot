@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/PaulSonOfLars/gotgbot/v2"
@@ -39,6 +40,8 @@ type Updater struct {
 
 	// stopIdling is the channel that blocks the main thread from exiting, to keep the bots running.
 	stopIdling chan struct{}
+	// serverMu protects webhookServer without being held across blocking Shutdown/handler waits.
+	serverMu sync.Mutex
 	// webhookServer is the server in charge of receiving all incoming webhook updates.
 	webhookServer *http.Server
 
@@ -242,16 +245,37 @@ func (u *Updater) Idle() {
 // When using long polling, Stop() will wait for the getUpdates call to return, which may cause a delay due to the
 // request timeout.
 func (u *Updater) Stop() error {
-	// Stop any running servers.
-	if u.webhookServer != nil {
-		err := u.webhookServer.Shutdown(context.Background())
-		if err != nil {
+	// Stop any running server without holding serverMu across blocking Shutdown/handler waits,
+	// and remove registered bots under the same serverMu acquisition that observes a nil server
+	// so StartWebhook cannot slip a new bot+server pair in between.
+	var bots []botData
+	for {
+		u.serverMu.Lock()
+		srv := u.webhookServer
+		if srv == nil {
+			bots = u.botMapping.removeAllBots()
+			u.serverMu.Unlock()
+			break
+		}
+		u.serverMu.Unlock()
+
+		if err := srv.Shutdown(context.Background()); err != nil {
 			return fmt.Errorf("failed to shutdown server: %w", err)
 		}
+		u.serverMu.Lock()
+		if u.webhookServer == srv {
+			u.webhookServer = nil
+			bots = u.botMapping.removeAllBots()
+			u.serverMu.Unlock()
+			break
+		}
+		u.serverMu.Unlock()
 	}
 
 	// Close all existing bot channels.
-	u.StopAllBots()
+	for _, bData := range bots {
+		bData.stop()
+	}
 
 	// Stop the dispatcher from processing any further updates.
 	u.Dispatcher.Stop()
@@ -283,16 +307,35 @@ func (u *Updater) StopAllBots() {
 // This does NOT set the webhook on telegram - this should be done by the caller.
 // The opts parameter allows for specifying various webhook settings.
 func (u *Updater) StartWebhook(b *gotgbot.Bot, urlPath string, opts WebhookOpts) error {
+	u.serverMu.Lock()
+	defer u.serverMu.Unlock()
+
 	if u.webhookServer != nil {
 		return ErrExpectedEmptyServer
 	}
+	if urlPath == "" {
+		return fmt.Errorf("failed to add webhook: expected a non-empty url path: %w", ErrEmptyPath)
+	}
 
-	err := u.AddWebhook(b, urlPath, &AddWebhookOpts{SecretToken: opts.SecretToken})
+	tls, err := parseWebhookTLS(opts)
 	if err != nil {
+		return err
+	}
+
+	var lc net.ListenConfig
+	// TODO: Expose Listen context
+	ln, err := lc.Listen(context.Background(), opts.GetListenNet(), opts.ListenAddr)
+	if err != nil {
+		return fmt.Errorf("failed to listen on %s:%s: %w", opts.GetListenNet(), opts.ListenAddr, err)
+	}
+
+	if err := u.AddWebhook(b, urlPath, &AddWebhookOpts{SecretToken: opts.SecretToken}); err != nil {
+		_ = ln.Close()
 		return fmt.Errorf("failed to add webhook: %w", err)
 	}
 
-	return u.StartServer(opts)
+	u.serveWebhookLocked(ln, opts, tls)
+	return nil
 }
 
 // AddWebhookOpts stores any optional parameters for the Updater.AddWebhook method.
@@ -343,21 +386,30 @@ func (u *Updater) GetHandlerFunc(pathPrefix string) http.HandlerFunc {
 	return u.botMapping.getHandlerFunc(u.Logger, u.UnhandledErrFunc, pathPrefix)
 }
 
+func parseWebhookTLS(opts WebhookOpts) (bool, error) {
+	switch {
+	case opts.CertFile == "" && opts.KeyFile == "":
+		return false, nil
+	case opts.CertFile != "" && opts.KeyFile != "":
+		return true, nil
+	default:
+		return false, ErrMissingCertOrKeyFile
+	}
+}
+
 // StartServer starts the webhook server for all the bots added via AddWebhook.
 // It is recommended to call this BEFORE calling setWebhooks.
 // The opts parameter allows for specifying TLS settings.
 func (u *Updater) StartServer(opts WebhookOpts) error {
-	var tls bool
-	switch {
-	case opts.CertFile == "" && opts.KeyFile == "":
-		tls = false
-	case opts.CertFile != "" && opts.KeyFile != "":
-		tls = true
-	default:
-		return ErrMissingCertOrKeyFile
+	tls, err := parseWebhookTLS(opts)
+	if err != nil {
+		return err
 	}
 
 	// Check this before listening, so a rejected call doesn't leave a listener open.
+	u.serverMu.Lock()
+	defer u.serverMu.Unlock()
+
 	if u.webhookServer != nil {
 		return ErrExpectedEmptyServer
 	}
@@ -369,22 +421,27 @@ func (u *Updater) StartServer(opts WebhookOpts) error {
 		return fmt.Errorf("failed to listen on %s:%s: %w", opts.GetListenNet(), opts.ListenAddr, err)
 	}
 
-	u.webhookServer = &http.Server{
+	u.serveWebhookLocked(ln, opts, tls)
+	return nil
+}
+
+func (u *Updater) serveWebhookLocked(ln net.Listener, opts WebhookOpts, tls bool) {
+	srv := &http.Server{
 		Handler:           u.GetHandlerFunc("/"),
 		ReadTimeout:       opts.ReadTimeout,
 		ReadHeaderTimeout: opts.ReadHeaderTimeout,
 	}
+	u.webhookServer = srv
 
 	go func() {
+		var serveErr error
 		if tls {
-			err = u.webhookServer.ServeTLS(ln, opts.CertFile, opts.KeyFile)
+			serveErr = srv.ServeTLS(ln, opts.CertFile, opts.KeyFile)
 		} else {
-			err = u.webhookServer.Serve(ln)
+			serveErr = srv.Serve(ln)
 		}
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			panic("http server failed: " + err.Error())
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			panic("http server failed: " + serveErr.Error())
 		}
 	}()
-
-	return nil
 }

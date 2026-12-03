@@ -1,10 +1,13 @@
 package ext_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -680,4 +683,117 @@ func TestUpdaterStartServerTwiceDoesNotLeakListener(t *testing.T) {
 		t.Fatalf("rejected StartServer call left %s bound: %v", secondAddr, err)
 	}
 	_ = ln.Close()
+}
+
+type noopDispatcher struct{}
+
+func (noopDispatcher) Start(_ *gotgbot.Bot, updates <-chan json.RawMessage) {
+	for range updates {
+	}
+}
+func (noopDispatcher) Stop() {}
+
+func TestUpdaterStartWebhookValidationAndConcurrentStop(t *testing.T) {
+	t.Run("invalid_tls_does_not_register_bot", func(t *testing.T) {
+		u := ext.NewUpdater(noopDispatcher{}, nil)
+		b := &gotgbot.Bot{Token: "123:wh-tls", BotClient: &gotgbot.BaseBotClient{}}
+		if err := u.StartWebhook(b, "hook", ext.WebhookOpts{CertFile: "only-cert.pem"}); !errors.Is(err, ext.ErrMissingCertOrKeyFile) {
+			t.Fatalf("err = %v, want %v", err, ext.ErrMissingCertOrKeyFile)
+		}
+		if err := u.AddWebhook(b, "hook", nil); err != nil {
+			t.Fatalf("AddWebhook after failed StartWebhook: %v", err)
+		}
+		if err := u.Stop(); err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+	})
+
+	t.Run("concurrent_start_and_stop", func(t *testing.T) {
+		for iter := range 10 {
+			u := ext.NewUpdater(noopDispatcher{}, nil)
+			b := &gotgbot.Bot{Token: fmt.Sprintf("123:wh-race-%d", iter), BotClient: &gotgbot.BaseBotClient{}}
+
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				_ = u.StartWebhook(b, "hook", ext.WebhookOpts{ListenAddr: "127.0.0.1:0"})
+			}()
+			go func() {
+				defer wg.Done()
+				if err := u.Stop(); err != nil {
+					t.Errorf("iter %d: concurrent Stop: %v", iter, err)
+				}
+			}()
+			wg.Wait()
+
+			// If the server survived concurrent Stop(), its bot must still be registered too.
+			if err := u.StartServer(ext.WebhookOpts{ListenAddr: "127.0.0.1:0"}); errors.Is(err, ext.ErrExpectedEmptyServer) {
+				rec := httptest.NewRecorder()
+				u.GetHandlerFunc("/")(rec, httptest.NewRequest(http.MethodPost, "/hook", bytes.NewReader([]byte(`{}`))))
+				if rec.Code == http.StatusNotFound {
+					t.Fatalf("iter %d: webhook server survived without its bot (404)", iter)
+				}
+			}
+			if err := u.Stop(); err != nil {
+				t.Fatalf("iter %d: final Stop: %v", iter, err)
+			}
+		}
+	})
+}
+
+func TestUpdaterHandlerCallingStartServerDuringStopDoesNotDeadlock(t *testing.T) {
+	discardLog := slog.New(slog.NewTextHandler(io.Discard, nil))
+	d := ext.NewDispatcher(&ext.DispatcherOpts{Logger: discardLog})
+	u := ext.NewUpdater(d, &ext.UpdaterOpts{Logger: discardLog})
+
+	handlerStarted := make(chan struct{})
+	proceed := make(chan struct{})
+	d.AddHandler(ext.DummyHandler{F: func(_ *gotgbot.Bot, _ *ext.Context) error {
+		close(handlerStarted)
+		<-proceed
+		_ = u.StartServer(ext.WebhookOpts{ListenAddr: "127.0.0.1:0"})
+		return nil
+	}})
+
+	b := &gotgbot.Bot{Token: "123:handler-srv", BotClient: &gotgbot.BaseBotClient{}}
+	if err := u.AddWebhook(b, "hook", nil); err != nil {
+		t.Fatalf("AddWebhook: %v", err)
+	}
+
+	raw, _ := json.Marshal(gotgbot.Update{UpdateId: 1, Message: &gotgbot.Message{Text: "go"}})
+	u.GetHandlerFunc("/")(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/hook", bytes.NewReader(raw)))
+	<-handlerStarted
+
+	stopDone := make(chan error, 1)
+	go func() { stopDone <- u.Stop() }()
+
+	deadline := time.Now().Add(time.Second)
+	for {
+		probe := httptest.NewRecorder()
+		u.GetHandlerFunc("/")(probe, httptest.NewRequest(http.MethodPost, "/hook", bytes.NewReader(raw)))
+		if probe.Code == http.StatusNotFound {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for Stop() to remove bot")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	close(proceed)
+	select {
+	case err := <-stopDone:
+		if err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop deadlocked with handler calling StartServer")
+	}
+
+	// Shut down the server started by the handler via a second Stop with a reusable dispatcher.
+	u.Dispatcher = noopDispatcher{}
+	if err := u.Stop(); err != nil {
+		t.Fatalf("final Stop: %v", err)
+	}
 }
