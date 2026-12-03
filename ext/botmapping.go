@@ -28,7 +28,14 @@ type botData struct {
 	updateWriterControl *sync.WaitGroup
 	// stopUpdates allows us to close the stopUpdates loop.
 	stopUpdates chan struct{}
+	// dispatcherDone, when non-nil, is closed when the built-in Dispatcher.Start goroutine
+	// launched for this bot returns after updateChan is closed.
+	dispatcherDone chan struct{}
+	// addSeq is the monotonic registration sequence assigned when this bot was added.
+	addSeq uint64
 
+	// isWebhook distinguishes webhook bots (including root path "/") from polling bots.
+	isWebhook bool
 	// urlPath defines the incoming webhook URL path for this bot.
 	urlPath string
 	// webhookSecret stores the webhook secret for this bot.
@@ -43,6 +50,12 @@ type botMapping struct {
 	mux sync.RWMutex
 	// urlMapping allows us to keep track of the webhook urls that are in use.
 	urlMapping map[string]string
+	// addSeq is incremented whenever a bot is registered so Updater.Stop can tell
+	// whether a new bot was added after removeAllBots cleared the mapping.
+	addSeq uint64
+	// stoppedDispatchers holds dispatcherDone channels for bots removed via removeBot
+	// or removeAllBots so Updater.Stop still waits for them to drain before calling Dispatcher.Stop.
+	stoppedDispatchers []chan struct{}
 }
 
 var (
@@ -50,17 +63,17 @@ var (
 	ErrBotUrlPathAlreadyExists = errors.New("url path already exists in bot mapping")
 )
 
-func (m *botMapping) addWebhookBot(b *gotgbot.Bot, urlPath string, webhookSecret string) (*botData, error) {
-	return m.addBot(b, urlPath, webhookSecret, nil)
+func (m *botMapping) addWebhookBot(b *gotgbot.Bot, urlPath string, webhookSecret string, dispatcherDone chan struct{}) (*botData, error) {
+	return m.addBot(b, true, urlPath, webhookSecret, nil, dispatcherDone, 0)
 }
 
-func (m *botMapping) addPollingBot(b *gotgbot.Bot, ctxClose context.CancelFunc) (*botData, error) {
-	return m.addBot(b, "", "", ctxClose)
+func (m *botMapping) addPollingBot(b *gotgbot.Bot, ctxClose context.CancelFunc, dispatcherDone chan struct{}, initialWriters int) (*botData, error) {
+	return m.addBot(b, false, "", "", ctxClose, dispatcherDone, initialWriters)
 }
 
 // addBot Adds a new bot to the botMapping structure.
-// Pass an empty urlPath/webhookSecret if using polling instead of webhooks.
-func (m *botMapping) addBot(b *gotgbot.Bot, urlPath string, webhookSecret string, ctxClose context.CancelFunc) (*botData, error) {
+// Pass isWebhook=false and empty urlPath/webhookSecret if using polling instead of webhooks.
+func (m *botMapping) addBot(b *gotgbot.Bot, isWebhook bool, urlPath string, webhookSecret string, ctxClose context.CancelFunc, dispatcherDone chan struct{}, initialWriters int) (*botData, error) {
 	// Clean up the URLPath such that it remains consistent.
 	urlPath = strings.TrimPrefix(urlPath, "/")
 
@@ -78,23 +91,55 @@ func (m *botMapping) addBot(b *gotgbot.Bot, urlPath string, webhookSecret string
 		return nil, ErrBotAlreadyExists
 	}
 
-	if _, ok := m.urlMapping[urlPath]; urlPath != "" && ok {
-		return nil, ErrBotUrlPathAlreadyExists
+	if isWebhook {
+		if _, ok := m.urlMapping[urlPath]; ok {
+			return nil, ErrBotUrlPathAlreadyExists
+		}
 	}
 
+	writerWG := &sync.WaitGroup{}
+	if initialWriters > 0 {
+		writerWG.Add(initialWriters)
+	}
+
+	m.addSeq++
 	bData := botData{
 		bot:                  b,
 		updateChan:           make(chan json.RawMessage),
 		pollingContextCloser: ctxClose,
 		stopUpdates:          make(chan struct{}),
-		updateWriterControl:  &sync.WaitGroup{},
+		dispatcherDone:       dispatcherDone,
+		addSeq:               m.addSeq,
+		updateWriterControl:  writerWG,
+		isWebhook:            isWebhook,
 		urlPath:              urlPath,
 		webhookSecret:        webhookSecret,
 	}
 
 	m.mapping[bData.bot.Token] = bData
-	m.urlMapping[bData.urlPath] = bData.bot.Token
+	if bData.isWebhook {
+		m.urlMapping[bData.urlPath] = bData.bot.Token
+	}
 	return &bData, nil
+}
+
+func (m *botMapping) appendStoppedDispatcherLocked(done chan struct{}) {
+	if done == nil {
+		return
+	}
+	// Compact already-completed channels so repeated StopBot/StopAllBots calls on
+	// long-lived updaters do not retain closed channels indefinitely.
+	n := 0
+	for _, ch := range m.stoppedDispatchers {
+		select {
+		case <-ch:
+		default:
+			m.stoppedDispatchers[n] = ch
+			n++
+		}
+	}
+	clear(m.stoppedDispatchers[n:])
+	m.stoppedDispatchers = append(m.stoppedDispatchers[:n], done)
 }
 
 func (m *botMapping) removeBot(token string) (botData, bool) {
@@ -107,11 +152,14 @@ func (m *botMapping) removeBot(token string) (botData, bool) {
 	}
 
 	delete(m.mapping, token)
-	delete(m.urlMapping, bData.urlPath)
+	if bData.isWebhook {
+		delete(m.urlMapping, bData.urlPath)
+	}
+	m.appendStoppedDispatcherLocked(bData.dispatcherDone)
 	return bData, true
 }
 
-func (m *botMapping) removeAllBots() []botData {
+func (m *botMapping) removeAllBots() ([]botData, uint64) {
 	m.mux.Lock()
 	defer m.mux.Unlock()
 
@@ -119,9 +167,28 @@ func (m *botMapping) removeAllBots() []botData {
 	for key, bData := range m.mapping {
 		bots = append(bots, bData)
 		delete(m.mapping, key)
-		delete(m.urlMapping, bData.urlPath)
+		if bData.isWebhook {
+			delete(m.urlMapping, bData.urlPath)
+		}
+		m.appendStoppedDispatcherLocked(bData.dispatcherDone)
 	}
-	return bots
+	return bots, m.addSeq
+}
+
+func (m *botMapping) takeStoppedDispatchers() []chan struct{} {
+	m.mux.Lock()
+	defer m.mux.Unlock()
+
+	stopped := m.stoppedDispatchers
+	m.stoppedDispatchers = nil
+	return stopped
+}
+
+func (m *botMapping) currentSeq() uint64 {
+	m.mux.RLock()
+	defer m.mux.RUnlock()
+
+	return m.addSeq
 }
 
 func (m *botMapping) getBots() []botData {
@@ -143,17 +210,24 @@ func (m *botMapping) getBot(token string) (botData, bool) {
 	return bData, ok
 }
 
-func (m *botMapping) getBotFromURL(urlPath string) (botData, bool) {
+// acquireBotFromURL looks up a bot by webhook URL path and increments its
+// updateWriterControl under the mapping read lock so concurrent bot removal
+// cannot Wait on the WaitGroup before this writer is registered.
+func (m *botMapping) acquireBotFromURL(urlPath string) (botData, bool) {
 	m.mux.RLock()
 	defer m.mux.RUnlock()
 
 	token, ok := m.urlMapping[urlPath]
 	if !ok {
-		return botData{}, ok
+		return botData{}, false
 	}
 
 	bData, ok := m.mapping[token]
-	return bData, ok
+	if !ok {
+		return botData{}, false
+	}
+	bData.updateWriterControl.Add(1)
+	return bData, true
 }
 
 func (m *botMapping) getHandlerFunc(logger *slog.Logger, errFunc ErrorFunc, prefix string) func(writer http.ResponseWriter, request *http.Request) {
@@ -166,14 +240,12 @@ func (m *botMapping) getHandlerFunc(logger *slog.Logger, errFunc ErrorFunc, pref
 			return
 		}
 
-		b, ok := m.getBotFromURL(strings.TrimPrefix(r.URL.Path, prefix))
+		b, ok := m.acquireBotFromURL(strings.TrimPrefix(r.URL.Path, prefix))
 		if !ok {
 			// If we don't recognise the URL, we return a 404.
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-
-		b.updateWriterControl.Add(1)
 		defer b.updateWriterControl.Done()
 
 		if b.shouldStopUpdates() {

@@ -15,7 +15,7 @@ func TestDispatcherStop(t *testing.T) {
 	go d.Start(nil, make(chan json.RawMessage))
 
 	waited := false
-	d.waitGroup.Add(1)
+	wg := d.reserve()
 	d.limiter <- struct{}{}
 
 	// imitate a "wait"
@@ -24,7 +24,7 @@ func TestDispatcherStop(t *testing.T) {
 		waited = true
 
 		<-d.limiter
-		d.waitGroup.Done()
+		wg.Done()
 	}()
 
 	d.Stop()

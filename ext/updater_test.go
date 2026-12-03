@@ -236,6 +236,14 @@ func TestUpdater_GetHandlerFunc(t *testing.T) {
 		args args
 	}{
 		{
+			name: "root slash path",
+			args: args{
+				urlPath:       "/",
+				httpResponse:  http.StatusOK,
+				handlerPrefix: "/",
+				requestPath:   "/",
+			},
+		}, {
 			name: "simple path",
 			args: args{
 				urlPath:       "123:hello",
