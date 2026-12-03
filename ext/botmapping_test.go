@@ -18,7 +18,7 @@ func Test_botMapping(t *testing.T) {
 	t.Run("addBot", func(t *testing.T) {
 		// check that bots can be added fine
 		var err error
-		origBdata, err = bm.addPollingBot(b, nil)
+		origBdata, err = bm.addPollingBot(b, nil, 0)
 		if err != nil {
 			t.Errorf("expected to be able to add a new bot fine: %s", err.Error())
 			t.FailNow()
@@ -31,7 +31,7 @@ func Test_botMapping(t *testing.T) {
 
 	t.Run("doubleAdd", func(t *testing.T) {
 		// Adding the same bot twice should fail
-		_, err := bm.addPollingBot(b, nil)
+		_, err := bm.addPollingBot(b, nil, 0)
 		if err == nil {
 			t.Errorf("adding the same bot twice should throw an error")
 			t.FailNow()
@@ -87,7 +87,7 @@ func Test_botData_isUpdateChannelStopped(t *testing.T) {
 	ctxCancelled := false
 	bData, err := bm.addPollingBot(b, func() {
 		ctxCancelled = true
-	})
+	}, 0)
 	if err != nil {
 		t.Errorf("bot with token %s should not have failed to be added", b.Token)
 		return

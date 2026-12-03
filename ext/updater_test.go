@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -680,4 +682,91 @@ func TestUpdaterStartServerTwiceDoesNotLeakListener(t *testing.T) {
 		t.Fatalf("rejected StartServer call left %s bound: %v", secondAddr, err)
 	}
 	_ = ln.Close()
+}
+
+type blockingBody struct {
+	entered chan struct{}
+	release chan struct{}
+	payload []byte
+	done    bool
+}
+
+func (b *blockingBody) Read(p []byte) (int, error) {
+	if b.done {
+		return 0, io.EOF
+	}
+	close(b.entered)
+	<-b.release
+	b.done = true
+	return copy(p, b.payload), io.EOF
+}
+
+func TestWebhookStopBotWaitsForActiveHandlerWriter(t *testing.T) {
+	discardLog := slog.New(slog.NewTextHandler(io.Discard, nil))
+	d := ext.NewDispatcher(&ext.DispatcherOpts{Logger: discardLog})
+	u := ext.NewUpdater(d, &ext.UpdaterOpts{Logger: discardLog})
+
+	handled := make(chan struct{})
+	d.AddHandler(ext.DummyHandler{F: func(_ *gotgbot.Bot, _ *ext.Context) error {
+		close(handled)
+		return nil
+	}})
+
+	b := &gotgbot.Bot{Token: "123:wh-writer", BotClient: &gotgbot.BaseBotClient{}}
+	if err := u.AddWebhook(b, "hook", nil); err != nil {
+		t.Fatalf("AddWebhook: %v", err)
+	}
+
+	raw, _ := json.Marshal(gotgbot.Update{UpdateId: 1, Message: &gotgbot.Message{Text: "ok"}})
+	body := &blockingBody{entered: make(chan struct{}), release: make(chan struct{}), payload: raw}
+	reqDone := make(chan struct{})
+	go func() {
+		defer close(reqDone)
+		u.GetHandlerFunc("/")(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/hook", body))
+	}()
+	<-body.entered
+
+	stopDone := make(chan struct{})
+	go func() {
+		u.StopBot(b.Token)
+		close(stopDone)
+	}()
+	select {
+	case <-stopDone:
+		t.Fatal("StopBot returned while webhook handler was still active")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(body.release)
+	<-reqDone
+	<-stopDone
+	select {
+	case <-handled:
+	case <-time.After(time.Second):
+		t.Fatal("in-flight webhook update was not handled")
+	}
+}
+
+type noopClient struct{ gotgbot.BaseBotClient }
+
+func (c *noopClient) RequestWithContext(ctx context.Context, _, _ string, _ map[string]any, _ *gotgbot.RequestOpts) (json.RawMessage, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestUpdaterConcurrentStartPollingAndStopBot(t *testing.T) {
+	discardLog := slog.New(slog.NewTextHandler(io.Discard, nil))
+	for iter := range 30 {
+		d := ext.NewDispatcher(&ext.DispatcherOpts{Logger: discardLog})
+		u := ext.NewUpdater(d, &ext.UpdaterOpts{Logger: discardLog})
+		token := fmt.Sprintf("123:poll-%d", iter)
+		b := &gotgbot.Bot{Token: token, BotClient: &noopClient{}}
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); _ = u.StartPolling(b, nil) }()
+		go func() { defer wg.Done(); u.StopBot(token) }()
+		wg.Wait()
+		u.StopAllBots()
+	}
 }
