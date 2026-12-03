@@ -146,12 +146,13 @@ func (u *Updater) StartPolling(b *gotgbot.Bot, opts *PollingOpts) error {
 
 	ctx, closeFn := context.WithCancel(context.Background())
 
-	bData, err := u.botMapping.addPollingBot(b, closeFn)
+	builtIn, dispatcherDone := u.prepareDispatcher()
+	bData, err := u.botMapping.addPollingBot(b, closeFn, dispatcherDone)
 	if err != nil {
 		return fmt.Errorf("failed to add bot with long polling: %w", err)
 	}
 
-	go u.Dispatcher.Start(b, bData.updateChan)
+	u.launchDispatcher(builtIn, dispatcherDone, b, bData.updateChan)
 
 	bData.updateWriterControl.Add(1)
 	go func() {
@@ -228,6 +229,27 @@ func (u *Updater) pollingLoop(ctx context.Context, bData *botData, opts *gotgbot
 	}
 }
 
+func (u *Updater) prepareDispatcher() (*Dispatcher, chan struct{}) {
+	if d, ok := u.Dispatcher.(*Dispatcher); ok {
+		return d, make(chan struct{})
+	}
+	return nil, nil
+}
+
+func (u *Updater) launchDispatcher(builtIn *Dispatcher, done chan struct{}, b *gotgbot.Bot, updates <-chan json.RawMessage) {
+	if builtIn != nil {
+		go func() {
+			defer close(done)
+			builtIn.Start(b, updates)
+		}()
+		return
+	}
+	// Preserve existing behaviour for custom UpdateDispatcher implementations, which may
+	// rely on Stop() to unblock Start().
+	d := u.Dispatcher
+	go d.Start(b, updates)
+}
+
 // Idle starts an infinite loop to avoid the program exciting while the background threads handle updates.
 func (u *Updater) Idle() {
 	// Create the idling channel
@@ -252,6 +274,12 @@ func (u *Updater) Stop() error {
 
 	// Close all existing bot channels.
 	u.StopAllBots()
+
+	// Wait for built-in Dispatcher.Start loops (including bots previously removed via
+	// StopBot or StopAllBots) to finish draining their closed update channels.
+	for _, done := range u.botMapping.takeStoppedDispatchers() {
+		<-done
+	}
 
 	// Stop the dispatcher from processing any further updates.
 	u.Dispatcher.Stop()
@@ -314,13 +342,14 @@ func (u *Updater) AddWebhook(b *gotgbot.Bot, urlPath string, opts *AddWebhookOpt
 		secretToken = opts.SecretToken
 	}
 
-	bData, err := u.botMapping.addWebhookBot(b, urlPath, secretToken)
+	builtIn, dispatcherDone := u.prepareDispatcher()
+	bData, err := u.botMapping.addWebhookBot(b, urlPath, secretToken, dispatcherDone)
 	if err != nil {
 		return fmt.Errorf("failed to add webhook for bot: %w", err)
 	}
 
 	// Webhook has been added; relevant dispatcher should also be started.
-	go u.Dispatcher.Start(b, bData.updateChan)
+	u.launchDispatcher(builtIn, dispatcherDone, b, bData.updateChan)
 	return nil
 }
 

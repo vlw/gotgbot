@@ -28,6 +28,9 @@ type botData struct {
 	updateWriterControl *sync.WaitGroup
 	// stopUpdates allows us to close the stopUpdates loop.
 	stopUpdates chan struct{}
+	// dispatcherDone, when non-nil, is closed when the built-in Dispatcher.Start goroutine
+	// launched for this bot returns after updateChan is closed.
+	dispatcherDone chan struct{}
 
 	// urlPath defines the incoming webhook URL path for this bot.
 	urlPath string
@@ -43,6 +46,9 @@ type botMapping struct {
 	mux sync.RWMutex
 	// urlMapping allows us to keep track of the webhook urls that are in use.
 	urlMapping map[string]string
+	// stoppedDispatchers holds dispatcherDone channels for bots removed via removeBot
+	// or removeAllBots so Updater.Stop waits for them to drain before calling Dispatcher.Stop.
+	stoppedDispatchers []chan struct{}
 }
 
 var (
@@ -50,17 +56,17 @@ var (
 	ErrBotUrlPathAlreadyExists = errors.New("url path already exists in bot mapping")
 )
 
-func (m *botMapping) addWebhookBot(b *gotgbot.Bot, urlPath string, webhookSecret string) (*botData, error) {
-	return m.addBot(b, urlPath, webhookSecret, nil)
+func (m *botMapping) addWebhookBot(b *gotgbot.Bot, urlPath string, webhookSecret string, dispatcherDone chan struct{}) (*botData, error) {
+	return m.addBot(b, urlPath, webhookSecret, nil, dispatcherDone)
 }
 
-func (m *botMapping) addPollingBot(b *gotgbot.Bot, ctxClose context.CancelFunc) (*botData, error) {
-	return m.addBot(b, "", "", ctxClose)
+func (m *botMapping) addPollingBot(b *gotgbot.Bot, ctxClose context.CancelFunc, dispatcherDone chan struct{}) (*botData, error) {
+	return m.addBot(b, "", "", ctxClose, dispatcherDone)
 }
 
 // addBot Adds a new bot to the botMapping structure.
 // Pass an empty urlPath/webhookSecret if using polling instead of webhooks.
-func (m *botMapping) addBot(b *gotgbot.Bot, urlPath string, webhookSecret string, ctxClose context.CancelFunc) (*botData, error) {
+func (m *botMapping) addBot(b *gotgbot.Bot, urlPath string, webhookSecret string, ctxClose context.CancelFunc, dispatcherDone chan struct{}) (*botData, error) {
 	// Clean up the URLPath such that it remains consistent.
 	urlPath = strings.TrimPrefix(urlPath, "/")
 
@@ -87,6 +93,7 @@ func (m *botMapping) addBot(b *gotgbot.Bot, urlPath string, webhookSecret string
 		updateChan:           make(chan json.RawMessage),
 		pollingContextCloser: ctxClose,
 		stopUpdates:          make(chan struct{}),
+		dispatcherDone:       dispatcherDone,
 		updateWriterControl:  &sync.WaitGroup{},
 		urlPath:              urlPath,
 		webhookSecret:        webhookSecret,
@@ -95,6 +102,25 @@ func (m *botMapping) addBot(b *gotgbot.Bot, urlPath string, webhookSecret string
 	m.mapping[bData.bot.Token] = bData
 	m.urlMapping[bData.urlPath] = bData.bot.Token
 	return &bData, nil
+}
+
+func (m *botMapping) appendStoppedDispatcherLocked(done chan struct{}) {
+	if done == nil {
+		return
+	}
+	// Compact already-completed channels so repeated StopBot/StopAllBots calls on
+	// long-lived updaters do not retain closed channels indefinitely.
+	n := 0
+	for _, ch := range m.stoppedDispatchers {
+		select {
+		case <-ch:
+		default:
+			m.stoppedDispatchers[n] = ch
+			n++
+		}
+	}
+	clear(m.stoppedDispatchers[n:])
+	m.stoppedDispatchers = append(m.stoppedDispatchers[:n], done)
 }
 
 func (m *botMapping) removeBot(token string) (botData, bool) {
@@ -108,6 +134,7 @@ func (m *botMapping) removeBot(token string) (botData, bool) {
 
 	delete(m.mapping, token)
 	delete(m.urlMapping, bData.urlPath)
+	m.appendStoppedDispatcherLocked(bData.dispatcherDone)
 	return bData, true
 }
 
@@ -120,8 +147,18 @@ func (m *botMapping) removeAllBots() []botData {
 		bots = append(bots, bData)
 		delete(m.mapping, key)
 		delete(m.urlMapping, bData.urlPath)
+		m.appendStoppedDispatcherLocked(bData.dispatcherDone)
 	}
 	return bots
+}
+
+func (m *botMapping) takeStoppedDispatchers() []chan struct{} {
+	m.mux.Lock()
+	defer m.mux.Unlock()
+
+	stopped := m.stoppedDispatchers
+	m.stoppedDispatchers = nil
+	return stopped
 }
 
 func (m *botMapping) getBots() []botData {

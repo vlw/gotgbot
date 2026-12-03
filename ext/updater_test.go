@@ -1,10 +1,13 @@
 package ext_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -680,4 +683,123 @@ func TestUpdaterStartServerTwiceDoesNotLeakListener(t *testing.T) {
 		t.Fatalf("rejected StartServer call left %s bound: %v", secondAddr, err)
 	}
 	_ = ln.Close()
+}
+
+func TestUpdaterShutdownDrainsInFlightUpdates(t *testing.T) {
+	discardLog := slog.New(slog.NewTextHandler(io.Discard, nil))
+	raw, _ := json.Marshal(gotgbot.Update{UpdateId: 1, Message: &gotgbot.Message{Text: "hi"}})
+
+	for _, maxRoutines := range []int{0, 1, -1} {
+		for iter := range 20 {
+			d := ext.NewDispatcher(&ext.DispatcherOpts{MaxRoutines: maxRoutines, Logger: discardLog})
+			u := ext.NewUpdater(d, &ext.UpdaterOpts{Logger: discardLog})
+
+			var handled atomic.Int32
+			d.AddHandler(ext.DummyHandler{F: func(_ *gotgbot.Bot, _ *ext.Context) error {
+				handled.Add(1)
+				return nil
+			}})
+
+			b := &gotgbot.Bot{Token: fmt.Sprintf("123:drain-%d-%d", maxRoutines, iter), BotClient: &gotgbot.BaseBotClient{}}
+			if err := u.AddWebhook(b, "hook", nil); err != nil {
+				t.Fatalf("AddWebhook: %v", err)
+			}
+
+			h := u.GetHandlerFunc("/")
+			const total = 4
+			for range total {
+				rec := httptest.NewRecorder()
+				h(rec, httptest.NewRequest(http.MethodPost, "/hook", bytes.NewReader(raw)))
+				if rec.Code != http.StatusOK {
+					t.Fatalf("POST /hook status = %d, want 200", rec.Code)
+				}
+			}
+			// Immediately stop while Dispatcher.Start is still dispatching the last update.
+			if err := u.Stop(); err != nil {
+				t.Fatalf("Stop: %v", err)
+			}
+			if handled.Load() != total {
+				t.Fatalf("maxRoutines=%d iter=%d: handled=%d != %d", maxRoutines, iter, handled.Load(), total)
+			}
+		}
+	}
+}
+
+func TestUpdaterStopAllBotsThenStopDrainsQueuedUpdates(t *testing.T) {
+	discardLog := slog.New(slog.NewTextHandler(io.Discard, nil))
+	for _, concurrent := range []bool{false, true} {
+		d := ext.NewDispatcher(&ext.DispatcherOpts{MaxRoutines: 1, Logger: discardLog})
+		u := ext.NewUpdater(d, &ext.UpdaterOpts{Logger: discardLog})
+
+		firstStarted := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		var handled atomic.Int32
+		d.AddHandler(ext.DummyHandler{F: func(_ *gotgbot.Bot, ctx *ext.Context) error {
+			if ctx.Update.UpdateId == 1 {
+				close(firstStarted)
+				<-releaseFirst
+			}
+			handled.Add(1)
+			return nil
+		}})
+
+		b := &gotgbot.Bot{Token: "123:stopall-drain", BotClient: &gotgbot.BaseBotClient{}}
+		if err := u.AddWebhook(b, "hook", nil); err != nil {
+			t.Fatalf("AddWebhook: %v", err)
+		}
+		h := u.GetHandlerFunc("/")
+		post := func(id int64) {
+			raw, _ := json.Marshal(gotgbot.Update{UpdateId: id, Message: &gotgbot.Message{Text: "x"}})
+			h(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/hook", bytes.NewReader(raw)))
+		}
+		post(1)
+		<-firstStarted
+		post(2)
+
+		stopAllDone := make(chan struct{})
+		stopDone := make(chan error, 1)
+		if concurrent {
+			go func() { u.StopAllBots(); close(stopAllDone) }()
+			go func() { stopDone <- u.Stop() }()
+		} else {
+			u.StopAllBots()
+			close(stopAllDone)
+			go func() { stopDone <- u.Stop() }()
+		}
+		select {
+		case err := <-stopDone:
+			t.Fatalf("Stop returned before queued update drained (concurrent=%v, err=%v)", concurrent, err)
+		case <-time.After(30 * time.Millisecond):
+		}
+		close(releaseFirst)
+		<-stopAllDone
+		if err := <-stopDone; err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		if handled.Load() != 2 {
+			t.Fatalf("concurrent=%v: handled=%d, want 2", concurrent, handled.Load())
+		}
+	}
+}
+
+type customStopDispatcher struct{ stopCh chan struct{} }
+
+func (d *customStopDispatcher) Start(_ *gotgbot.Bot, _ <-chan json.RawMessage) { <-d.stopCh }
+func (d *customStopDispatcher) Stop()                                          { close(d.stopCh) }
+
+func TestUpdaterStopDoesNotDeadlockCustomDispatcher(t *testing.T) {
+	u := ext.NewUpdater(&customStopDispatcher{stopCh: make(chan struct{})}, nil)
+	if err := u.AddWebhook(&gotgbot.Bot{Token: "123:custom", BotClient: &gotgbot.BaseBotClient{}}, "hook", nil); err != nil {
+		t.Fatalf("AddWebhook: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- u.Stop() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Stop deadlocked on custom UpdateDispatcher")
+	}
 }

@@ -18,7 +18,7 @@ func Test_botMapping(t *testing.T) {
 	t.Run("addBot", func(t *testing.T) {
 		// check that bots can be added fine
 		var err error
-		origBdata, err = bm.addPollingBot(b, nil)
+		origBdata, err = bm.addPollingBot(b, nil, nil)
 		if err != nil {
 			t.Errorf("expected to be able to add a new bot fine: %s", err.Error())
 			t.FailNow()
@@ -31,7 +31,7 @@ func Test_botMapping(t *testing.T) {
 
 	t.Run("doubleAdd", func(t *testing.T) {
 		// Adding the same bot twice should fail
-		_, err := bm.addPollingBot(b, nil)
+		_, err := bm.addPollingBot(b, nil, nil)
 		if err == nil {
 			t.Errorf("adding the same bot twice should throw an error")
 			t.FailNow()
@@ -87,7 +87,7 @@ func Test_botData_isUpdateChannelStopped(t *testing.T) {
 	ctxCancelled := false
 	bData, err := bm.addPollingBot(b, func() {
 		ctxCancelled = true
-	})
+	}, nil)
 	if err != nil {
 		t.Errorf("bot with token %s should not have failed to be added", b.Token)
 		return
@@ -104,5 +104,37 @@ func Test_botData_isUpdateChannelStopped(t *testing.T) {
 	}
 	if !ctxCancelled {
 		t.Errorf("bot with token %s should have a cancelled context ", b.Token)
+	}
+}
+
+func Test_botMapping_stoppedDispatchersCompactsClosed(t *testing.T) {
+	bm := botMapping{}
+	openDone := make(chan struct{})
+	if _, err := bm.addPollingBot(&gotgbot.Bot{Token: "OPEN", BotClient: &gotgbot.BaseBotClient{}}, nil, openDone); err != nil {
+		t.Fatalf("addPollingBot(open): %v", err)
+	}
+	bm.removeBot("OPEN")
+
+	for range 100 {
+		done := make(chan struct{})
+		if _, err := bm.addPollingBot(&gotgbot.Bot{Token: "CLOSED", BotClient: &gotgbot.BaseBotClient{}}, nil, done); err != nil {
+			t.Fatalf("addPollingBot(closed): %v", err)
+		}
+		bm.removeBot("CLOSED")
+		close(done)
+	}
+
+	remaining := bm.takeStoppedDispatchers()
+	if len(remaining) > 2 {
+		t.Fatalf("retained %d entries after 100 cycles, want <= 2", len(remaining))
+	}
+	found := false
+	for _, ch := range remaining {
+		if ch == openDone {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("open dispatcherDone channel was prematurely dropped")
 	}
 }
