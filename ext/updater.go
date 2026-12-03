@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/PaulSonOfLars/gotgbot/v2"
@@ -39,6 +40,16 @@ type Updater struct {
 
 	// stopIdling is the channel that blocks the main thread from exiting, to keep the bots running.
 	stopIdling chan struct{}
+	// stopMu protects stopIdling, stopped, dispatcherStopped, and lastStoppedSeq across Idle, Stop, and bot registration.
+	stopMu sync.Mutex
+	// stopped records whether Stop has completed for the latest registration sequence and closed stopIdling.
+	stopped bool
+	// dispatcherStopped records whether Stop has already invoked Dispatcher.Stop for lastStoppedSeq.
+	dispatcherStopped bool
+	// lastStoppedSeq is the bot registration sequence covered by the last Dispatcher.Stop call.
+	lastStoppedSeq uint64
+	// stopCallMu serializes concurrent Updater.Stop calls so every caller waits for full shutdown.
+	stopCallMu sync.Mutex
 	// webhookServer is the server in charge of receiving all incoming webhook updates.
 	webhookServer *http.Server
 
@@ -151,6 +162,7 @@ func (u *Updater) StartPolling(b *gotgbot.Bot, opts *PollingOpts) error {
 		return fmt.Errorf("failed to add bot with long polling: %w", err)
 	}
 
+	u.markRunning(bData.addSeq)
 	go u.Dispatcher.Start(b, bData.updateChan)
 
 	bData.updateWriterControl.Add(1)
@@ -228,13 +240,29 @@ func (u *Updater) pollingLoop(ctx context.Context, bData *botData, opts *gotgbot
 	}
 }
 
-// Idle starts an infinite loop to avoid the program exciting while the background threads handle updates.
+func (u *Updater) markRunning(seq uint64) {
+	u.stopMu.Lock()
+	if !u.stopped || u.lastStoppedSeq < seq {
+		u.stopped = false
+	}
+	u.stopMu.Unlock()
+}
+
+// Idle starts an infinite loop to avoid the program exiting while the background threads handle updates.
 func (u *Updater) Idle() {
-	// Create the idling channel
-	u.stopIdling = make(chan struct{})
+	u.stopMu.Lock()
+	if u.stopped {
+		u.stopMu.Unlock()
+		return
+	}
+	if u.stopIdling == nil {
+		u.stopIdling = make(chan struct{})
+	}
+	stopCh := u.stopIdling
+	u.stopMu.Unlock()
 
 	// Wait until some input is received from the idle channel, which will stop the idling.
-	<-u.stopIdling
+	<-stopCh
 }
 
 // Stop stops the current updater and dispatcher instances.
@@ -242,6 +270,9 @@ func (u *Updater) Idle() {
 // When using long polling, Stop() will wait for the getUpdates call to return, which may cause a delay due to the
 // request timeout.
 func (u *Updater) Stop() error {
+	u.stopCallMu.Lock()
+	defer u.stopCallMu.Unlock()
+
 	// Stop any running servers.
 	if u.webhookServer != nil {
 		err := u.webhookServer.Shutdown(context.Background())
@@ -250,16 +281,35 @@ func (u *Updater) Stop() error {
 		}
 	}
 
-	// Close all existing bot channels.
-	u.StopAllBots()
-
-	// Stop the dispatcher from processing any further updates.
-	u.Dispatcher.Stop()
-
-	// Finally, stop idling.
-	if u.stopIdling != nil {
-		close(u.stopIdling)
+	// Close all existing bot channels and capture the registration sequence at that moment.
+	bots, stopSeq := u.botMapping.removeAllBots()
+	for _, bData := range bots {
+		bData.stop()
 	}
+
+	// Stop the dispatcher at most once per registration sequence so non-idempotent
+	// custom dispatchers do not panic on repeated Stop() calls.
+	u.stopMu.Lock()
+	shouldStopDispatcher := !u.dispatcherStopped || u.lastStoppedSeq != stopSeq
+	if shouldStopDispatcher {
+		u.dispatcherStopped = true
+		u.lastStoppedSeq = stopSeq
+	}
+	u.stopMu.Unlock()
+	if shouldStopDispatcher {
+		u.Dispatcher.Stop()
+	}
+
+	// Only stop idling if no new bot was registered after removeAllBots ran.
+	u.stopMu.Lock()
+	if u.botMapping.currentSeq() == stopSeq {
+		u.stopped = true
+		if u.stopIdling != nil {
+			close(u.stopIdling)
+			u.stopIdling = nil
+		}
+	}
+	u.stopMu.Unlock()
 	return nil
 }
 
@@ -274,7 +324,8 @@ func (u *Updater) StopBot(token string) bool {
 }
 
 func (u *Updater) StopAllBots() {
-	for _, bData := range u.botMapping.removeAllBots() {
+	bots, _ := u.botMapping.removeAllBots()
+	for _, bData := range bots {
 		bData.stop()
 	}
 }
@@ -320,6 +371,7 @@ func (u *Updater) AddWebhook(b *gotgbot.Bot, urlPath string, opts *AddWebhookOpt
 	}
 
 	// Webhook has been added; relevant dispatcher should also be started.
+	u.markRunning(bData.addSeq)
 	go u.Dispatcher.Start(b, bData.updateChan)
 	return nil
 }
@@ -374,6 +426,9 @@ func (u *Updater) StartServer(opts WebhookOpts) error {
 		ReadTimeout:       opts.ReadTimeout,
 		ReadHeaderTimeout: opts.ReadHeaderTimeout,
 	}
+	u.stopMu.Lock()
+	u.stopped = false
+	u.stopMu.Unlock()
 
 	go func() {
 		if tls {

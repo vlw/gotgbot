@@ -681,3 +681,148 @@ func TestUpdaterStartServerTwiceDoesNotLeakListener(t *testing.T) {
 	}
 	_ = ln.Close()
 }
+
+type countingDispatcher struct {
+	stopCalls atomic.Int32
+	blockOnce chan struct{}
+	released  chan struct{}
+	stopOnce  bool
+	stopCh    chan struct{}
+}
+
+func (d *countingDispatcher) Start(_ *gotgbot.Bot, updates <-chan json.RawMessage) {
+	if d.stopOnce {
+		<-d.stopCh
+		return
+	}
+	for range updates {
+	}
+}
+
+func (d *countingDispatcher) Stop() {
+	n := d.stopCalls.Add(1)
+	if d.stopOnce {
+		close(d.stopCh) // Panics if called twice.
+		return
+	}
+	if n == 1 && d.blockOnce != nil {
+		close(d.blockOnce)
+		<-d.released
+	}
+}
+
+func TestUpdaterIdleAndStopLifecycle(t *testing.T) {
+	t.Run("stop_before_idle_returns_immediately", func(t *testing.T) {
+		u := ext.NewUpdater(&countingDispatcher{}, nil)
+		if err := u.Stop(); err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		done := make(chan struct{})
+		go func() { u.Idle(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("Idle blocked after Stop")
+		}
+	})
+
+	t.Run("concurrent_idle_and_stop", func(t *testing.T) {
+		for range 20 {
+			u := ext.NewUpdater(&countingDispatcher{}, nil)
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() { defer wg.Done(); u.Idle() }()
+			go func() { defer wg.Done(); _ = u.Stop() }()
+			wg.Wait()
+		}
+	})
+
+	t.Run("restart_after_stop_blocks_idle", func(t *testing.T) {
+		u := ext.NewUpdater(&countingDispatcher{}, nil)
+		if err := u.Stop(); err != nil {
+			t.Fatalf("first Stop: %v", err)
+		}
+		if err := u.AddWebhook(&gotgbot.Bot{Token: "123:restart", BotClient: &gotgbot.BaseBotClient{}}, "hook", nil); err != nil {
+			t.Fatalf("AddWebhook after Stop: %v", err)
+		}
+		done := make(chan struct{})
+		go func() { u.Idle(); close(done) }()
+		select {
+		case <-done:
+			t.Fatal("Idle returned immediately after restart")
+		case <-time.After(30 * time.Millisecond):
+		}
+		if err := u.Stop(); err != nil {
+			t.Fatalf("second Stop: %v", err)
+		}
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("Idle did not unblock after second Stop")
+		}
+	})
+}
+
+func TestUpdaterConcurrentDoubleStopCallsCustomDispatcherOnce(t *testing.T) {
+	cd := &countingDispatcher{stopOnce: true, stopCh: make(chan struct{})}
+	u := ext.NewUpdater(cd, nil)
+	if err := u.AddWebhook(&gotgbot.Bot{Token: "123:once", BotClient: &gotgbot.BaseBotClient{}}, "hook", nil); err != nil {
+		t.Fatalf("AddWebhook: %v", err)
+	}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	for range 2 {
+		go func() {
+			defer wg.Done()
+			if err := u.Stop(); err != nil {
+				t.Errorf("Stop: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := cd.stopCalls.Load(); got != 1 {
+		t.Fatalf("custom Dispatcher.Stop called %d times, want 1", got)
+	}
+}
+
+func TestUpdaterAddBotDuringStopDrainKeepsIdleBlocked(t *testing.T) {
+	cd := &countingDispatcher{blockOnce: make(chan struct{}), released: make(chan struct{})}
+	u := ext.NewUpdater(cd, nil)
+	if err := u.AddWebhook(&gotgbot.Bot{Token: "123:b1", BotClient: &gotgbot.BaseBotClient{}}, "hook1", nil); err != nil {
+		t.Fatalf("AddWebhook(b1): %v", err)
+	}
+
+	idleDone := make(chan struct{})
+	go func() { u.Idle(); close(idleDone) }()
+
+	stop1Done := make(chan error, 1)
+	go func() { stop1Done <- u.Stop() }()
+	<-cd.blockOnce
+
+	// Register b2 while Stop() is blocked in Dispatcher.Stop().
+	if err := u.AddWebhook(&gotgbot.Bot{Token: "123:b2", BotClient: &gotgbot.BaseBotClient{}}, "hook2", nil); err != nil {
+		t.Fatalf("AddWebhook(b2): %v", err)
+	}
+	close(cd.released)
+	if err := <-stop1Done; err != nil {
+		t.Fatalf("first Stop: %v", err)
+	}
+
+	select {
+	case <-idleDone:
+		t.Fatal("Idle returned while newly registered b2 is still active")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	if err := u.Stop(); err != nil {
+		t.Fatalf("second Stop: %v", err)
+	}
+	if got := cd.stopCalls.Load(); got != 2 {
+		t.Fatalf("Dispatcher.Stop called %d times, want 2", got)
+	}
+	select {
+	case <-idleDone:
+	case <-time.After(time.Second):
+		t.Fatal("Idle did not unblock after second Stop")
+	}
+}

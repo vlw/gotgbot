@@ -28,6 +28,8 @@ type botData struct {
 	updateWriterControl *sync.WaitGroup
 	// stopUpdates allows us to close the stopUpdates loop.
 	stopUpdates chan struct{}
+	// addSeq is the monotonic registration sequence assigned when this bot was added.
+	addSeq uint64
 
 	// urlPath defines the incoming webhook URL path for this bot.
 	urlPath string
@@ -43,6 +45,9 @@ type botMapping struct {
 	mux sync.RWMutex
 	// urlMapping allows us to keep track of the webhook urls that are in use.
 	urlMapping map[string]string
+	// addSeq is incremented whenever a bot is registered so Updater.Stop can detect
+	// bots registered after removeAllBots cleared the mapping.
+	addSeq uint64
 }
 
 var (
@@ -82,11 +87,13 @@ func (m *botMapping) addBot(b *gotgbot.Bot, urlPath string, webhookSecret string
 		return nil, ErrBotUrlPathAlreadyExists
 	}
 
+	m.addSeq++
 	bData := botData{
 		bot:                  b,
 		updateChan:           make(chan json.RawMessage),
 		pollingContextCloser: ctxClose,
 		stopUpdates:          make(chan struct{}),
+		addSeq:               m.addSeq,
 		updateWriterControl:  &sync.WaitGroup{},
 		urlPath:              urlPath,
 		webhookSecret:        webhookSecret,
@@ -111,7 +118,7 @@ func (m *botMapping) removeBot(token string) (botData, bool) {
 	return bData, true
 }
 
-func (m *botMapping) removeAllBots() []botData {
+func (m *botMapping) removeAllBots() ([]botData, uint64) {
 	m.mux.Lock()
 	defer m.mux.Unlock()
 
@@ -121,7 +128,14 @@ func (m *botMapping) removeAllBots() []botData {
 		delete(m.mapping, key)
 		delete(m.urlMapping, bData.urlPath)
 	}
-	return bots
+	return bots, m.addSeq
+}
+
+func (m *botMapping) currentSeq() uint64 {
+	m.mux.RLock()
+	defer m.mux.RUnlock()
+
+	return m.addSeq
 }
 
 func (m *botMapping) getBots() []botData {
